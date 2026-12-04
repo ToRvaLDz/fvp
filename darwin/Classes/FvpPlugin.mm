@@ -190,10 +190,17 @@ private:
         [[maybe_unused]] const auto value = ((NSNumber*)call.arguments[@"value"]).boolValue;
 #if TARGET_OS_OSX
 #else
+        // Toggle only the mix bit: keep the current mode and options, which the app may have
+        // configured (e.g. audio_session's moviePlayback mode or interruption handling).
+        AVAudioSession* session = [AVAudioSession sharedInstance];
+        AVAudioSessionCategoryOptions options = session.categoryOptions;
         if (value) {
-            [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
+            options |= AVAudioSessionCategoryOptionMixWithOthers;
         } else {
-            [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:nil];
+            options &= ~AVAudioSessionCategoryOptionMixWithOthers;
+        }
+        if (![session.category isEqualToString:AVAudioSessionCategoryPlayback] || options != session.categoryOptions) {
+            [session setCategory:AVAudioSessionCategoryPlayback mode:session.mode options:options error:nil];
         }
 #endif
         result(nil);
