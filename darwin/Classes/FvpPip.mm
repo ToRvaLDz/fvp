@@ -33,7 +33,9 @@ constexpr double kActiveInterval = 1.0 / 30.0;
 // the PiP window is small, no need for full resolution CPU conversion
 constexpr int kMaxSide = 960;
 // the host view must be on screen and not hidden, otherwise PiP can't start
-constexpr CGFloat kHostSide = 2.0;
+constexpr CGFloat kHostHeight = 4.0;
+constexpr CGFloat kHostMinWidth = 2.0;
+constexpr CGFloat kHostMaxWidth = 16.0;
 
 void RunOnMain(dispatch_block_t block) {
     if ([NSThread isMainThread])
@@ -62,12 +64,15 @@ API_AVAILABLE(ios(15.0))
     std::atomic<bool> live_;
     std::atomic<double> lastEnqueue_;
     BOOL restoredRequested_; // main thread only
+    CGFloat aspect_;         // main thread only, width / height of the host view
+    id backgroundObserver_;
 
     std::mutex tapMtx_; // serializes frame conversion, protects pool_
     CVPixelBufferPoolRef pool_;
     int poolWidth_;
     int poolHeight_;
     int tapFrames_;
+    int tapCalls_; // only touched by the decoder thread (and reset under playerMtx_ at tap install)
 }
 @end
 
@@ -86,10 +91,12 @@ API_AVAILABLE(ios(15.0))
     live_ = false;
     lastEnqueue_ = 0.0;
     restoredRequested_ = NO;
+    aspect_ = 1.0;
     pool_ = NULL;
     poolWidth_ = 0;
     poolHeight_ = 0;
     tapFrames_ = 0;
+    tapCalls_ = 0;
     timebase_ = NULL;
 
     layer_ = [[AVSampleBufferDisplayLayer alloc] init];
@@ -101,6 +108,19 @@ API_AVAILABLE(ios(15.0))
         layer_.controlTimebase = tb; // the layer retains it
         timebase_ = tb;              // we keep our +1 to update it from the decoder thread
     }
+
+    // diagnostics: does PiP's willStart beat the app's backgrounding?
+    __weak FvpPip* observerSelf = self;
+    backgroundObserver_ = [[NSNotificationCenter defaultCenter]
+        addObserverForName:UIApplicationDidEnterBackgroundNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification* note) {
+                    FvpPip* strongSelf = observerSelf;
+                    if (strongSelf)
+                        NSLog(@"[fvp-pip] app did enter background, pip active=%d enabled=%d", strongSelf->active_.load(),
+                              strongSelf->enabled_.load());
+                }];
 
     channel_ = [FlutterMethodChannel methodChannelWithName:@"fvp/pip" binaryMessenger:messenger];
     __weak FvpPip* weakSelf = self;
@@ -116,6 +136,8 @@ API_AVAILABLE(ios(15.0))
 }
 
 - (void)dealloc {
+    if (backgroundObserver_)
+        [[NSNotificationCenter defaultCenter] removeObserver:backgroundObserver_];
     [self unbindAll];
     if (pool_)
         CVPixelBufferPoolRelease(pool_);
@@ -131,7 +153,9 @@ API_AVAILABLE(ios(15.0))
         NSDictionary* args = [call.arguments isKindOfClass:[NSDictionary class]] ? (NSDictionary*)call.arguments : @{};
         [self applyEnabled:[(NSNumber*)args[@"enabled"] boolValue]
                    playing:[(NSNumber*)args[@"playing"] boolValue]
-                      live:[(NSNumber*)args[@"live"] boolValue]];
+                      live:[(NSNumber*)args[@"live"] boolValue]
+                   aspectW:[(NSNumber*)args[@"aspectW"] doubleValue]
+                   aspectH:[(NSNumber*)args[@"aspectH"] doubleValue]];
         result(nil);
     } else {
         result(FlutterMethodNotImplemented);
@@ -146,12 +170,15 @@ API_AVAILABLE(ios(15.0))
 
 #pragma mark - Configuration (main thread)
 
-- (void)applyEnabled:(BOOL)enabled playing:(BOOL)playing live:(BOOL)live {
+- (void)applyEnabled:(BOOL)enabled playing:(BOOL)playing live:(BOOL)live aspectW:(double)aspectW aspectH:(double)aspectH {
+    if (aspectW > 0 && aspectH > 0)
+        aspect_ = (CGFloat)(aspectW / aspectH);
     enabled_ = enabled;
     playing_ = playing;
     live_ = live;
     if (enabled) {
         [self ensureHostAttached];
+        [self updateHostFrame];
         [self ensureController];
     }
     if (pip_) {
@@ -200,15 +227,26 @@ API_AVAILABLE(ios(15.0))
         return;
     }
     if (!hostView_) {
-        hostView_ = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kHostSide, kHostSide)];
+        hostView_ = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kHostHeight, kHostHeight)];
         hostView_.userInteractionEnabled = NO;
         hostView_.isAccessibilityElement = NO;
         hostView_.backgroundColor = [UIColor clearColor];
         hostView_.alpha = 0.01; // not hidden: hidden layers can't start PiP
-        layer_.frame = hostView_.bounds;
         [hostView_.layer addSublayer:layer_];
     }
     [window addSubview:hostView_];
+}
+
+// A tiny view shaped like the video, in case AVKit derives the window aspect from the layer bounds.
+- (void)updateHostFrame {
+    if (!hostView_)
+        return;
+    const CGFloat width = std::min(std::max(kHostHeight * aspect_, kHostMinWidth), kHostMaxWidth);
+    hostView_.frame = CGRectMake(0, 0, width, kHostHeight);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer_.frame = hostView_.bounds;
+    [CATransaction commit];
 }
 
 - (void)ensureController {
@@ -284,6 +322,7 @@ API_AVAILABLE(ios(15.0))
         });
         tapInstalled_ = true;
         tapFrames_ = 0;
+        tapCalls_ = 0;
     } else {
         [self clearTapLocked];
     }
@@ -319,16 +358,31 @@ API_AVAILABLE(ios(15.0))
 // Called by mdk on its video thread with the player's video_mtx_ held: never wait for main here.
 // Must not modify `frame`: the caller detaches it afterwards. Always returns 0 (no pending frames).
 - (int)handleFrame:(mdk::VideoFrame&)frame track:(int)track {
-    if (track != 0 || !frame.isValid() || frame.planeCount() <= 0)
+    @autoreleasepool {
+        return [self handleFrameInPool:frame track:track];
+    }
+}
+
+- (int)handleFrameInPool:(mdk::VideoFrame&)frame track:(int)track {
+    if (tapCalls_ == 0) {
+        // first callback, unconditionally: tells whether mdk delivers anything at all
+        NSLog(@"[fvp-pip] first tap callback track=%d valid=%d planes=%d %dx%d fmt=%d ts=%.3f", track, frame.isValid(),
+              frame.isValid() ? frame.planeCount() : -1, frame.isValid() ? frame.width() : 0,
+              frame.isValid() ? frame.height() : 0, frame.isValid() ? (int)frame.format() : -1,
+              frame.isValid() ? frame.timestamp() : -1.0);
+    }
+    tapCalls_++;
+    if (!frame.isValid() || frame.planeCount() <= 0) {
+        if (tapCalls_ % 100 == 1)
+            NSLog(@"[fvp-pip] tap callback without data (calls=%d, track=%d, valid=%d)", tapCalls_, track, frame.isValid());
         return 0;
+    }
     const double now = CACurrentMediaTime();
     const double interval = active_.load() ? kActiveInterval : kIdleInterval;
     if (now - lastEnqueue_.load() < interval)
         return 0;
 
     std::lock_guard<std::mutex> lock(tapMtx_);
-    if (tapFrames_ == 0)
-        NSLog(@"[fvp-pip] first frame in tap %dx%d fmt=%d", frame.width(), frame.height(), (int)frame.format());
     tapFrames_++;
 
     if (!layer_.readyForMoreMediaData)
@@ -476,8 +530,8 @@ API_AVAILABLE(ios(15.0))
 - (void)pictureInPictureController:(AVPictureInPictureController*)pictureInPictureController
     failedToStartPictureInPictureWithError:(NSError*)error {
     NSLog(@"[fvp-pip] failed to start: %@", error);
-    active_ = false;
-    [self updateTap];
+    // willStart already told Dart the window was up, and AVKit gives no didStop after a failure
+    [self finishPictureInPictureWithRestored:NO];
 }
 
 - (void)pictureInPictureController:(AVPictureInPictureController*)pictureInPictureController
@@ -489,23 +543,28 @@ API_AVAILABLE(ios(15.0))
 }
 
 - (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureController*)pictureInPictureController {
+    const BOOL restored = restoredRequested_;
+    restoredRequested_ = NO;
+    [self finishPictureInPictureWithRestored:restored];
+}
+
+// Common end of a PiP session. `restored`: the restore callback already told Dart.
+- (void)finishPictureInPictureWithRestored:(BOOL)restored {
     active_ = false;
     [self updateTap];
     [self send:@"modeChanged" arguments:@{@"active" : @NO}];
-    const BOOL restored = restoredRequested_;
-    restoredRequested_ = NO;
     // No restore callback: the window was closed by the user, unless the app is already in the
     // foreground (stopped because the app came back), which counts as a restore.
     const BOOL appInBackground = [UIApplication sharedApplication].applicationState == UIApplicationStateBackground;
-    NSLog(@"[fvp-pip] did stop restored=%d appInBackground=%d", restored, appInBackground);
+    NSLog(@"[fvp-pip] stopped restored=%d appInBackground=%d", restored, appInBackground);
     if (restored)
         return;
     if (!appInBackground) {
         [self send:@"stopped" arguments:@{@"restored" : @YES}];
         return;
     }
-    // Closed window in background: pause natively too, so audio can't outlive the window even if
-    // the Dart side is not scheduled right now. Dart also pauses on stopped(restored: false).
+    // Closed (or failed) window in background: pause natively too, so audio can't outlive the
+    // window even if the Dart side is not scheduled right now. Dart also pauses on stopped(restored: false).
     {
         std::lock_guard<std::mutex> lock(playerMtx_);
         if (player_)
