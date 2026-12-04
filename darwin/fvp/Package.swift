@@ -24,6 +24,7 @@ let package = Package(
             path: ".",
             sources: [
                 "Sources/fvp/FvpPlugin.mm",
+                "Sources/fvp/FvpPip.mm",
                 "Sources/fvp/callbacks.cpp",
             ],
             resources: [
@@ -40,6 +41,8 @@ let package = Package(
                 .linkedFramework("Flutter", .when(platforms: [.iOS])),
                 .linkedFramework("FlutterMacOS", .when(platforms: [.macOS])),
                 .linkedFramework("AVFoundation"),
+                .linkedFramework("AVKit"),
+                .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("Metal"),
             ]
