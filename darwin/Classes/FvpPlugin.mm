@@ -5,6 +5,7 @@
 #define USE_TEXCACHE 0
 
 #import "FvpPlugin.h"
+#import "FvpPip.h"
 #include "mdk/RenderAPI.h"
 #include "mdk/Player.h"
 #import <AVFoundation/AVFoundation.h>
@@ -120,6 +121,9 @@ private:
 
 @interface FvpPlugin () {
     unordered_map<int64_t, shared_ptr<TexturePlayer>> players;
+#if TARGET_OS_IOS
+    id pip_; // FvpPip (iOS 15+), nil otherwise
+#endif
 }
 @property(readonly, strong, nonatomic) NSObject<FlutterTextureRegistry>* texRegistry;
 @end
@@ -135,6 +139,9 @@ private:
 #endif
     FlutterMethodChannel* channel = [FlutterMethodChannel methodChannelWithName:@"fvp" binaryMessenger:messenger];
     FvpPlugin* instance = [[FvpPlugin alloc] initWithRegistrar:registrar];
+#if TARGET_OS_IOS
+    [instance pipSetUpWithMessenger:messenger];
+#endif
 #if TARGET_OS_OSX
 #else
   [registrar addApplicationDelegate:instance];
@@ -167,10 +174,16 @@ private:
         const auto height = ((NSNumber*)call.arguments[@"height"]).intValue;
         auto player = make_shared<TexturePlayer>(handle, width, height, _texRegistry);
         players[player->textureId()] = player;
+#if TARGET_OS_IOS
+        [self pipBindPlayer:player.get() token:player->textureId()];
+#endif
         result(@(player->textureId()));
     } else if ([call.method isEqualToString:@"ReleaseRT"]) {
         const auto texId = ((NSNumber*)call.arguments[@"texture"]).longLongValue;
         [_texRegistry unregisterTexture:texId];
+#if TARGET_OS_IOS
+        [self pipUnbindToken:texId]; // before the player is destroyed
+#endif
         players.erase(texId);
         result(nil);
     } else if ([call.method isEqualToString:@"MixWithOthers"]) {
@@ -191,17 +204,59 @@ private:
 
 // ios only, optional. called first in dealloc(texture registry is still alive). plugin instance must be registered via publish
 - (void)detachFromEngineForRegistrar:(NSObject<FlutterPluginRegistrar> *)registrar {
+#if TARGET_OS_IOS
+  [self pipUnbindAll];
+#endif
   players.clear();
 }
 
 #if TARGET_OS_OSX
 #else
 - (void)applicationWillTerminate:(UIApplication *)application {
+#if TARGET_OS_IOS
+  [self pipUnbindAll];
+#endif
   players.clear();
 }
 
 - (void)sceneDidDisconnect:(UIScene*)scene API_AVAILABLE(ios(13.0)) {
+#if TARGET_OS_IOS
+  [self pipUnbindAll];
+#endif
   players.clear();
+}
+#endif
+
+#if TARGET_OS_IOS
+#pragma mark - Picture in Picture (ziptv2 fork)
+
+- (void)pipSetUpWithMessenger:(NSObject<FlutterBinaryMessenger>*)messenger {
+  if (@available(iOS 15.0, *)) {
+    pip_ = [[FvpPip alloc] initWithMessenger:messenger];
+  }
+}
+
+- (void)pipBindPlayer:(Player*)player token:(int64_t)token {
+  if (@available(iOS 15.0, *)) {
+    [(FvpPip*)pip_ bindPlayer:static_cast<void*>(player) token:token];
+  }
+}
+
+- (void)pipUnbindToken:(int64_t)token {
+  if (@available(iOS 15.0, *)) {
+    [(FvpPip*)pip_ unbindPlayerWithToken:token];
+  }
+}
+
+// the frame tap holds a raw pointer to the mdk player: always unbind before players are destroyed
+- (void)pipUnbindAll {
+  if (@available(iOS 15.0, *)) {
+    [(FvpPip*)pip_ unbindAll];
+  }
+}
+
+- (void)dealloc {
+  [self pipUnbindAll];
 }
 #endif
 @end
