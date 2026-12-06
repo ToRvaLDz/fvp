@@ -45,6 +45,8 @@ let package = Package(
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("Metal"),
+                .linkedFramework("QuartzCore"),
+                .linkedFramework("UIKit", .when(platforms: [.iOS])),
             ]
         ),
         .binaryTarget(
