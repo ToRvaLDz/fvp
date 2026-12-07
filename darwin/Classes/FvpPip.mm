@@ -265,6 +265,18 @@ API_AVAILABLE(ios(15.0))
     [CATransaction commit];
 }
 
+// Restore animation target: the full window. finishPictureInPicture shrinks it back.
+- (void)expandHostForRestore {
+    UIView* superview = hostView_.superview;
+    if (!superview)
+        return;
+    hostView_.frame = superview.bounds;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer_.frame = hostView_.bounds;
+    [CATransaction commit];
+}
+
 - (void)ensureController {
     if (pip_ || !hostView_.superview)
         return;
@@ -568,6 +580,9 @@ API_AVAILABLE(ios(15.0))
     NSLog(@"[fvp-pip] restore user interface");
     restoredRequested_ = YES;
     [self send:@"stopped" arguments:@{@"restored" : @YES}];
+    // AVKit animates the window back onto the source view: grow the tiny host view to the whole
+    // window (where the player is), else the window flies into the top-left corner and vanishes.
+    [self expandHostForRestore];
     completionHandler(YES);
 }
 
@@ -581,6 +596,7 @@ API_AVAILABLE(ios(15.0))
 - (void)finishPictureInPictureWithRestored:(BOOL)restored {
     active_ = false;
     [self updateTap];
+    [self updateHostFrame]; // back to the tiny shape after a restore animation
     [self send:@"modeChanged" arguments:@{@"active" : @NO}];
     // No restore callback: the window was closed by the user, unless the app is already in the
     // foreground (stopped because the app came back), which counts as a restore.
