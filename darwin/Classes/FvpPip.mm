@@ -66,6 +66,7 @@ API_AVAILABLE(ios(15.0))
     BOOL restoredRequested_; // main thread only
     CGFloat aspect_;         // main thread only, width / height of the host view
     id backgroundObserver_;
+    id lockObserver_; // screen locked while in PiP: pause, like Android
 
     std::mutex tapMtx_; // serializes frame conversion, protects pool_
     CVPixelBufferPoolRef pool_;
@@ -122,6 +123,19 @@ API_AVAILABLE(ios(15.0))
                               strongSelf->enabled_.load());
                 }];
 
+    // iOS gives no lifecycle change when the device locks during PiP (the app is already in background).
+    // Protected data going away is the only public lock signal: it needs a passcode and lags the lock
+    // by a few seconds, but it is App Store safe.
+    lockObserver_ = [[NSNotificationCenter defaultCenter]
+        addObserverForName:UIApplicationProtectedDataWillBecomeUnavailable
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification* note) {
+                    FvpPip* strongSelf = observerSelf;
+                    if (strongSelf)
+                        [strongSelf pauseForLock];
+                }];
+
     channel_ = [FlutterMethodChannel methodChannelWithName:@"fvp/pip" binaryMessenger:messenger];
     __weak FvpPip* weakSelf = self;
     [channel_ setMethodCallHandler:^(FlutterMethodCall* call, FlutterResult result) {
@@ -138,6 +152,8 @@ API_AVAILABLE(ios(15.0))
 - (void)dealloc {
     if (backgroundObserver_)
         [[NSNotificationCenter defaultCenter] removeObserver:backgroundObserver_];
+    if (lockObserver_)
+        [[NSNotificationCenter defaultCenter] removeObserver:lockObserver_];
     [self unbindAll];
     if (pool_)
         CVPixelBufferPoolRelease(pool_);
@@ -472,6 +488,19 @@ API_AVAILABLE(ios(15.0))
     if (tapFrames_ % 100 == 1)
         NSLog(@"[fvp-pip] enqueued frame #%d active=%d pts=%.2f", tapFrames_, active_.load(), seconds);
     return 0;
+}
+
+#pragma mark - Lock
+
+- (void)pauseForLock {
+    NSLog(@"[fvp-pip] device locking, pip active=%d playing=%d", active_.load(), playing_.load());
+    if (!active_.load() || !playing_.load())
+        return;
+    playing_ = false; // Dart confirms through configure
+    if (timebase_)
+        CMTimebaseSetRate(timebase_, 0.0);
+    [self send:@"action" arguments:@{@"kind" : @"pause"}];
+    [pip_ invalidatePlaybackState];
 }
 
 #pragma mark - AVPictureInPictureSampleBufferPlaybackDelegate
