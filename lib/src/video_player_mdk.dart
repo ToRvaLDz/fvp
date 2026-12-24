@@ -43,6 +43,15 @@ class MdkVideoPlayer extends mdk.Player {
     return super.dispose();
   }
 
+  void _addBufferingUpdate(int pos, int bufLen) {
+    if (streamCtl.isClosed) return;
+    streamCtl
+        .add(VideoEvent(eventType: VideoEventType.bufferingUpdate, buffered: [
+      DurationRange(
+          Duration(microseconds: pos), Duration(milliseconds: pos + bufLen))
+    ]));
+  }
+
   MdkVideoPlayer() : super() {
     onMediaStatus.listen((event) {
       if (streamCtl.isClosed) return;
@@ -88,13 +97,12 @@ class MdkVideoPlayer extends mdk.Player {
       _log.fine(
           '$hashCode player$nativeHandle onEvent: ${ev.category} - ${ev.detail} - ${ev.error}');
       if (ev.category == "reader.buffering") {
-        final pos = position;
-        final bufLen = buffered();
-        streamCtl.add(
-            VideoEvent(eventType: VideoEventType.bufferingUpdate, buffered: [
-          DurationRange(
-              Duration(microseconds: pos), Duration(milliseconds: pos + bufLen))
-        ]));
+        if (asyncCommands) {
+          samplePlayback()
+              .then((s) => _addBufferingUpdate(s.position, s.buffered));
+        } else {
+          _addBufferingUpdate(position, buffered());
+        }
       }
     });
 
@@ -481,15 +489,23 @@ class MdkVideoPlayerPlatform extends VideoPlayerPlatform {
     if (player == null) {
       return Duration.zero;
     }
-    final pos = player.position;
-    final bufLen = player.buffered();
-    final ranges = player.bufferedTimeRanges();
+    // No suspension on the synchronous path.
+    final sample = player.asyncCommands
+        ? await player.samplePlayback()
+        : (
+            position: player.position,
+            buffered: player.buffered(),
+            ranges: player.bufferedTimeRanges()
+          );
+    final pos = sample.position;
+    // disposed while reading
+    if (player.streamCtl.isClosed) return Duration(milliseconds: pos);
     player.streamCtl.add(VideoEvent(
         eventType: VideoEventType.bufferingUpdate,
-        buffered: ranges +
+        buffered: sample.ranges +
             [
               DurationRange(Duration(milliseconds: pos),
-                  Duration(milliseconds: pos + bufLen))
+                  Duration(milliseconds: pos + sample.buffered))
             ]));
     return Duration(milliseconds: pos);
   }
@@ -676,8 +692,19 @@ class MdkVideoPlayerPlatform extends VideoPlayerPlatform {
     if (player == null) return;
 
     if (player.isLive) {
-      final bufMax = player.buffered();
-      final pos = player.position;
+      final int bufMax;
+      final int pos;
+      if (player.asyncCommands) {
+        // Seeks keep their order: waiters resume in the order they arrived.
+        final sample = await player.samplePlayback();
+        // disposed meanwhile: its handle may belong to another player now
+        if (!identical(_players[playerId], player)) return;
+        bufMax = sample.buffered;
+        pos = sample.position;
+      } else {
+        bufMax = player.buffered();
+        pos = player.position;
+      }
       if (position.inMilliseconds <= pos ||
           position.inMilliseconds > pos + bufMax) {
         _log.fine(

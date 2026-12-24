@@ -98,6 +98,9 @@ abstract class Libfvp {
       Void Function(Int64, Float, Pointer<Void>, Int64),
       void Function(
           int, double, Pointer<Void>, int)>('MdkAsyncSetPlaybackRate');
+  static final asyncSample = instance.lookupFunction<
+      Void Function(Int64, Pointer<Void>, Int64),
+      void Function(int, Pointer<Void>, int)>('MdkAsyncSample');
   static final asyncDelete = instance.lookupFunction<
       Void Function(Int64, Pointer<Void>, Int64),
       void Function(int, Pointer<Void>, int)>('MdkAsyncDelete');

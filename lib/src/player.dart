@@ -19,6 +19,14 @@ import 'media_info.dart';
 import 'lib.dart';
 import 'extensions.dart';
 
+/// Position and buffering state of a player, read together. All values are in
+/// milliseconds.
+typedef PlaybackSample = ({
+  int position,
+  int buffered,
+  List<DurationRange> ranges
+});
+
 class Player {
   int get nativeHandle => _player.address;
 
@@ -29,14 +37,68 @@ class Player {
   @visibleForTesting
   static bool? debugAsyncCommands;
 
-  /// Whether [state], [volume], [playbackRate] and [dispose] run on a native per player queue
-  /// instead of the calling thread (iOS only: there they wait for the audio
-  /// system service, which would freeze the UI).
+  /// Whether [state], [volume], [playbackRate], [samplePlayback] and [dispose]
+  /// run on a native per player queue instead of the calling thread (iOS only:
+  /// there they can wait for the audio system service, which would freeze the
+  /// UI).
   bool get asyncCommands => _asyncCommands;
 
   /// Completes when every queued command so far has run. Already completed if
   /// not [asyncCommands].
   Future<void> get pendingCommands => _pendingCommands;
+
+  /// Number of native reads queued by [samplePlayback].
+  @visibleForTesting
+  int get debugSampleRequests => _sampleRequests;
+
+  /// [position], [buffered] and [bufferedTimeRanges] read off the calling
+  /// thread if [asyncCommands]. At most one read is queued at a time: callers
+  /// share it. The last value is returned if the player is disposed.
+  Future<PlaybackSample> samplePlayback() {
+    if (!_asyncCommands) {
+      return Future.value((
+        position: position,
+        buffered: buffered(),
+        ranges: bufferedTimeRanges()
+      ));
+    }
+    if (_disposed) return Future.value(_lastSample);
+    final waiting = _sampleRead;
+    if (waiting != null) return waiting.future;
+    final read = _sampleRead = Completer<PlaybackSample>();
+    _requestSample(read);
+    return read.future;
+  }
+
+  void _requestSample(Completer<PlaybackSample> read) {
+    final seeks = _seekCount;
+    ++_sampleRequests;
+    _pendingCommands = _queue(
+        (post, port) => Libfvp.asyncSample(nativeHandle, post, port),
+        onReply: (reply) {
+      if (read.isCompleted) return; // released by dispose
+      final values = (reply as List).cast<int>();
+      if (values.isNotEmpty) {
+        // A seek was made meanwhile, so this may be the position before it,
+        // which a synchronous read could never return after seek().
+        if (seeks != _seekCount) {
+          _requestSample(read);
+          return;
+        }
+        _lastSample = (
+          position: values[0],
+          buffered: values[1],
+          ranges: [
+            for (int i = 0; i < values[2]; ++i)
+              DurationRange(Duration(milliseconds: values[3 + 2 * i]),
+                  Duration(milliseconds: values[4 + 2 * i])),
+          ]
+        );
+      }
+      _sampleRead = null;
+      read.complete(_lastSample);
+    });
+  }
 
   Player() {
     _pp.value = _player;
@@ -208,6 +270,9 @@ class Player {
     // From here on [state] and [volume] are not queued any more.
     _disposed = true;
     _state = PlaybackState.stopped;
+    // Waiting readers are not held until the queue drains.
+    _sampleRead?.complete(_lastSample);
+    _sampleRead = null;
     // No command may be running while the texture and the callbacks go away:
     // releasing them on this thread could wait for the same mdk locks.
     await _pendingCommands;
@@ -240,13 +305,16 @@ class Player {
     _receivePort.close();
   }
 
-  /// Runs [post] with the port which receives the completion of the command.
+  /// Runs [post] with the port which receives the completion of the command,
+  /// and passes the posted message to [onReply].
   Future<void> _queue(
-      void Function(Pointer<Void> postCObject, int sendPort) post) {
+      void Function(Pointer<Void> postCObject, int sendPort) post,
+      {void Function(Object? reply)? onReply}) {
     final completer = Completer<void>();
     final port = RawReceivePort();
-    port.handler = (_) {
+    port.handler = (reply) {
       port.close();
+      onReply?.call(reply);
       completer.complete();
     };
     post(NativeApi.postCObject.cast(), port.sendPort.nativePort);
@@ -571,6 +639,7 @@ class Player {
   Future<int> seek(
       {required int position,
       SeekFlag flags = const SeekFlag(SeekFlag.defaultFlags)}) async {
+    ++_seekCount;
     if (!(_seeked?.isCompleted ?? true)) {
       _seeked?.complete(-2);
     }
@@ -896,6 +965,11 @@ class Player {
   Future<void> _pendingCommands = Future<void>.value();
   Future<void>? _disposal;
   bool _disposed = false; // set by the queued disposal only
+
+  Completer<PlaybackSample>? _sampleRead;
+  PlaybackSample _lastSample = (position: 0, buffered: 0, ranges: const []);
+  int _sampleRequests = 0;
+  int _seekCount = 0;
 
   bool _live = false;
   var _videoSize = Completer<ui.Size?>();

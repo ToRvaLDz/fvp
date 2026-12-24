@@ -4,11 +4,13 @@
 // found in the LICENSE file.
 
 #include "mdk/Player.h"
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 #include <iostream>
 #include <thread>
 #include "dart_api_types.h"
@@ -778,6 +780,50 @@ FVP_EXPORT void MdkAsyncSetPlaybackRate(int64_t handle, float rate, void* post_c
         const auto p = rawPlayer(handle);
         p->setPlaybackRate(p->object, rate);
     }, completion(post_c_object, send_port));
+}
+
+FVP_EXPORT void MdkAsyncSample(int64_t handle, void* post_c_object, int64_t send_port)
+{
+    constexpr int kMaxRanges = 16;
+    const auto postCObject = reinterpret_cast<bool(*)(Dart_Port, Dart_CObject*)>(post_c_object);
+    const auto postGeneration = currentDartPostGeneration();
+    // filled by the command, posted by the completion. empty: the command was dropped
+    const auto sample = make_shared<vector<int64_t>>();
+    playerQueues().post(handle, [=]{
+        const auto p = rawPlayer(handle);
+        sample->resize(3 + 2 * kMaxRanges);
+        auto& values = *sample;
+        values[0] = p->position(p->object);
+        values[1] = p->buffered(p->object, nullptr);
+        const int count = std::clamp(p->bufferedTimeRanges(p->object, values.data() + 3, kMaxRanges), 0, kMaxRanges);
+        values[2] = count;
+        sample->resize(3 + 2 * count);
+    }, [=]{
+        std::vector<Dart_CObject> objs;
+        std::vector<Dart_CObject*> ptrs;
+        objs.reserve(sample->size());
+        ptrs.reserve(sample->size());
+        for (const auto value : *sample) {
+            Dart_CObject v{
+                .type = Dart_CObject_kInt64,
+                .value = {
+                    .as_int64 = value,
+                }
+            };
+            objs.push_back(v);
+            ptrs.push_back(&objs.back());
+        }
+        Dart_CObject msg{
+            .type = Dart_CObject_kArray,
+            .value = {
+                .as_array = {
+                    .length = (int)ptrs.size(),
+                    .values = ptrs.data(),
+                },
+            },
+        };
+        postToDart(postCObject, send_port, &msg, postGeneration);
+    });
 }
 
 FVP_EXPORT void MdkAsyncDelete(int64_t handle, void* post_c_object, int64_t send_port)
