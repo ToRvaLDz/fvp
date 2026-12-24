@@ -37,6 +37,7 @@ FVP_EXPORT bool MdkSnapshot(int64_t handle, int64_t texId, int w, int h, void* p
 FVP_EXPORT void MdkAsyncOpen(int64_t handle);
 FVP_EXPORT void MdkAsyncSetState(int64_t handle, int state, void* post_c_object, int64_t send_port);
 FVP_EXPORT void MdkAsyncSetVolume(int64_t handle, float volume, void* post_c_object, int64_t send_port);
+FVP_EXPORT void MdkAsyncSetPlaybackRate(int64_t handle, float rate, void* post_c_object, int64_t send_port);
 FVP_EXPORT void MdkAsyncDelete(int64_t handle, void* post_c_object, int64_t send_port); // stop, then delete. last command
 
 enum CallbackType {

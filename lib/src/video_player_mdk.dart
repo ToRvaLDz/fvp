@@ -465,7 +465,9 @@ class MdkVideoPlayerPlatform extends VideoPlayerPlatform {
 
   @override
   Future<void> setPlaybackSpeed(int playerId, double speed) async {
-    _players[playerId]?.playbackRate = speed;
+    final player = _players[playerId];
+    player?.playbackRate = speed;
+    await _commandsOf(player);
   }
 
   @override

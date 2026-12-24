@@ -772,6 +772,14 @@ FVP_EXPORT void MdkAsyncSetVolume(int64_t handle, float volume, void* post_c_obj
     }, completion(post_c_object, send_port));
 }
 
+FVP_EXPORT void MdkAsyncSetPlaybackRate(int64_t handle, float rate, void* post_c_object, int64_t send_port)
+{
+    playerQueues().post(handle, [=]{
+        const auto p = rawPlayer(handle);
+        p->setPlaybackRate(p->object, rate);
+    }, completion(post_c_object, send_port));
+}
+
 FVP_EXPORT void MdkAsyncDelete(int64_t handle, void* post_c_object, int64_t send_port)
 {
     playerQueues().postFinal(handle, [=]{

@@ -29,7 +29,7 @@ class Player {
   @visibleForTesting
   static bool? debugAsyncCommands;
 
-  /// Whether [state], [volume] and [dispose] run on a native per player queue
+  /// Whether [state], [volume], [playbackRate] and [dispose] run on a native per player queue
   /// instead of the calling thread (iOS only: there they wait for the audio
   /// system service, which would freeze the UI).
   bool get asyncCommands => _asyncCommands;
@@ -438,6 +438,13 @@ class Player {
   /// Playback speed. 1.0 is original speed.
   set playbackRate(double value) {
     _playbackRate = value;
+    if (_asyncCommands) {
+      if (!_disposed) {
+        _pendingCommands = _queue((post, port) =>
+            Libfvp.asyncSetPlaybackRate(nativeHandle, value, post, port));
+      }
+      return;
+    }
     _player.ref.setPlaybackRate
             .asFunction<void Function(Pointer<mdkPlayer>, double)>()(
         _player.ref.object, value);
