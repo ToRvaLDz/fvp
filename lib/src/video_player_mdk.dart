@@ -43,12 +43,25 @@ class MdkVideoPlayer extends mdk.Player {
     return super.dispose();
   }
 
+  int _reportedSample = 0;
+
   /// The synchronous read of what [samplePlayback] reads on the queue.
   mdk.PlaybackSample get _syncSample => (
         position: position,
         buffered: buffered(),
         ranges: bufferedTimeRanges()
       );
+
+  /// [samplePlayback], emitting one bufferingUpdate per native read: after a
+  /// slow command many callers resume with the same value.
+  Future<mdk.PlaybackSample> _sampleAndReport() async {
+    final sample = await samplePlayback();
+    if (_reportedSample != sampleSerial) {
+      _reportedSample = sampleSerial;
+      _addBufferedRanges(sample);
+    }
+    return sample;
+  }
 
   void _addBufferedRanges(mdk.PlaybackSample sample) {
     // disposed while reading
@@ -118,8 +131,7 @@ class MdkVideoPlayer extends mdk.Player {
           '$hashCode player$nativeHandle onEvent: ${ev.category} - ${ev.detail} - ${ev.error}');
       if (ev.category == "reader.buffering") {
         if (asyncCommands) {
-          samplePlayback()
-              .then((s) => _addBufferingUpdate(s.position, s.buffered));
+          _sampleAndReport();
         } else {
           _addBufferingUpdate(position, buffered());
         }
@@ -512,8 +524,7 @@ class MdkVideoPlayerPlatform extends VideoPlayerPlatform {
     // No suspension on the synchronous path.
     final mdk.PlaybackSample sample;
     if (player.asyncCommands) {
-      sample = await player.samplePlayback();
-      player._addBufferedRanges(sample);
+      sample = await player._sampleAndReport();
     } else {
       sample = player._syncSample;
       player._addBufferedRanges(sample);
@@ -582,6 +593,9 @@ class MdkVideoPlayerPlatform extends VideoPlayerPlatform {
   Future<void> setMixWithOthers(bool mixWithOthers) async {
     FvpPlatform.instance.setMixWithOthers(mixWithOthers);
   }
+
+  @visibleForTesting
+  MdkVideoPlayer? debugPlayer(int playerId) => _players[playerId];
 
   // more apis for fvp controller
   bool isLive(int playerId) {

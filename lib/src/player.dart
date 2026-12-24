@@ -51,6 +51,13 @@ class Player {
   @visibleForTesting
   int get debugSampleRequests => _sampleRequests;
 
+  /// Number of [seek] calls.
+  @visibleForTesting
+  int get debugSeekCount => _seekCount;
+
+  /// Changes each time a native read brings a new value to [samplePlayback].
+  int get sampleSerial => _sampleSerial;
+
   /// [position], [buffered] and [bufferedTimeRanges] read off the calling
   /// thread. At most one read is queued at a time: callers share it. The last
   /// value is returned if the player is disposed. Requires [asyncCommands].
@@ -81,6 +88,7 @@ class Player {
           _requestSample(read);
           return;
         }
+        ++_sampleSerial;
         _lastSample = (
           position: values[0],
           buffered: values[1],
@@ -965,6 +973,7 @@ class Player {
   Completer<PlaybackSample>? _sampleRead;
   PlaybackSample _lastSample = (position: 0, buffered: 0, ranges: const []);
   int _sampleRequests = 0;
+  int _sampleSerial = 0;
   int _seekCount = 0;
 
   bool _live = false;
