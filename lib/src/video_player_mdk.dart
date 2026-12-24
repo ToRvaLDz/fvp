@@ -43,6 +43,26 @@ class MdkVideoPlayer extends mdk.Player {
     return super.dispose();
   }
 
+  /// The synchronous read of what [samplePlayback] reads on the queue.
+  mdk.PlaybackSample get _syncSample => (
+        position: position,
+        buffered: buffered(),
+        ranges: bufferedTimeRanges()
+      );
+
+  void _addBufferedRanges(mdk.PlaybackSample sample) {
+    // disposed while reading
+    if (streamCtl.isClosed) return;
+    final pos = sample.position;
+    streamCtl.add(VideoEvent(
+        eventType: VideoEventType.bufferingUpdate,
+        buffered: sample.ranges +
+            [
+              DurationRange(Duration(milliseconds: pos),
+                  Duration(milliseconds: pos + sample.buffered))
+            ]));
+  }
+
   void _addBufferingUpdate(int pos, int bufLen) {
     if (streamCtl.isClosed) return;
     streamCtl
@@ -490,24 +510,15 @@ class MdkVideoPlayerPlatform extends VideoPlayerPlatform {
       return Duration.zero;
     }
     // No suspension on the synchronous path.
-    final sample = player.asyncCommands
-        ? await player.samplePlayback()
-        : (
-            position: player.position,
-            buffered: player.buffered(),
-            ranges: player.bufferedTimeRanges()
-          );
-    final pos = sample.position;
-    // disposed while reading
-    if (player.streamCtl.isClosed) return Duration(milliseconds: pos);
-    player.streamCtl.add(VideoEvent(
-        eventType: VideoEventType.bufferingUpdate,
-        buffered: sample.ranges +
-            [
-              DurationRange(Duration(milliseconds: pos),
-                  Duration(milliseconds: pos + sample.buffered))
-            ]));
-    return Duration(milliseconds: pos);
+    final mdk.PlaybackSample sample;
+    if (player.asyncCommands) {
+      sample = await player.samplePlayback();
+      player._addBufferedRanges(sample);
+    } else {
+      sample = player._syncSample;
+      player._addBufferedRanges(sample);
+    }
+    return Duration(milliseconds: sample.position);
   }
 
   @override

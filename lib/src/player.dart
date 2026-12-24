@@ -52,15 +52,11 @@ class Player {
   int get debugSampleRequests => _sampleRequests;
 
   /// [position], [buffered] and [bufferedTimeRanges] read off the calling
-  /// thread if [asyncCommands]. At most one read is queued at a time: callers
-  /// share it. The last value is returned if the player is disposed.
+  /// thread. At most one read is queued at a time: callers share it. The last
+  /// value is returned if the player is disposed. Requires [asyncCommands].
   Future<PlaybackSample> samplePlayback() {
     if (!_asyncCommands) {
-      return Future.value((
-        position: position,
-        buffered: buffered(),
-        ranges: bufferedTimeRanges()
-      ));
+      throw StateError('samplePlayback() requires asyncCommands');
     }
     if (_disposed) return Future.value(_lastSample);
     final waiting = _sampleRead;
