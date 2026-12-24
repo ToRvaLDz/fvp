@@ -85,6 +85,18 @@ abstract class Libfvp {
   static final snapshot = instance.lookupFunction<
       Bool Function(Int64, Int64, Int, Int, Pointer<Void>, Int64),
       bool Function(int, int, int, int, Pointer<Void>, int)>('MdkSnapshot');
+  static final asyncOpen =
+      instance.lookupFunction<Void Function(Int64), void Function(int)>(
+          'MdkAsyncOpen');
+  static final asyncSetState = instance.lookupFunction<
+      Void Function(Int64, Int, Pointer<Void>, Int64),
+      void Function(int, int, Pointer<Void>, int)>('MdkAsyncSetState');
+  static final asyncSetVolume = instance.lookupFunction<
+      Void Function(Int64, Float, Pointer<Void>, Int64),
+      void Function(int, double, Pointer<Void>, int)>('MdkAsyncSetVolume');
+  static final asyncDelete = instance.lookupFunction<
+      Void Function(Int64, Pointer<Void>, Int64),
+      void Function(int, Pointer<Void>, int)>('MdkAsyncDelete');
   static final isEmulator = instance
       .lookupFunction<Bool Function(), bool Function()>('MdkIsEmulator');
   static final getVid = instance.lookupFunction<Pointer<Void> Function(Int64),

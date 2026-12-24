@@ -25,8 +25,24 @@ class Player {
   /// for builder
   final ValueNotifier<int?> textureId = ValueNotifier<int?>(null);
 
+  /// Forces [asyncCommands] on or off for players created afterwards.
+  @visibleForTesting
+  static bool? debugAsyncCommands;
+
+  /// Whether [state], [volume] and [dispose] run on a native per player queue
+  /// instead of the calling thread (iOS only: there they wait for the audio
+  /// system service, which would freeze the UI).
+  bool get asyncCommands => _asyncCommands;
+
+  /// Completes when every queued command so far has run. Already completed if
+  /// not [asyncCommands].
+  Future<void> get pendingCommands => _pendingCommands;
+
   Player() {
     _pp.value = _player;
+    if (_asyncCommands) {
+      Libfvp.asyncOpen(nativeHandle);
+    }
     _receivePort.listen((message) async {
       final type = message[0] as int;
       final rep = calloc<_CallbackReply>();
@@ -170,7 +186,10 @@ class Player {
   }
 
   /// Release resources
-  void dispose() async {
+  Future<void> dispose() =>
+      _asyncCommands ? (_disposal ??= _disposeQueued()) : _disposeSync();
+
+  Future<void> _disposeSync() async {
     if (_pp == nullptr) {
       textureId.dispose();
       return;
@@ -178,6 +197,38 @@ class Player {
     // await: ensure no player ref in fvp plugin before mdkPlayerAPI_delete() in dart
     await updateTexture(width: -1);
     state = PlaybackState.stopped;
+    _closeCallbacks();
+    Libmdk.instance.mdkPlayerAPI_delete(_pp);
+    calloc.free(_pp);
+    _pp = nullptr;
+    textureId.dispose();
+  }
+
+  Future<void> _disposeQueued() async {
+    // From here on [state] and [volume] are not queued any more.
+    _disposed = true;
+    _state = PlaybackState.stopped;
+    // No command may be running while the texture and the callbacks go away:
+    // releasing them on this thread could wait for the same mdk locks.
+    await _pendingCommands;
+    // Not updateTexture(width: -1): it waits for the video size, which never
+    // arrives if the media failed to open.
+    if ((textureId.value ?? -1) >= 0) {
+      // await: ensure no player ref in fvp plugin before mdkPlayerAPI_delete()
+      await FvpPlatform.instance.releaseTexture(nativeHandle, textureId.value!);
+      textureId.value = null;
+    }
+    _closeCallbacks();
+    // Stop and delete. The handle must not be used after this line.
+    final deleted = _queue(
+        (post, port) => Libfvp.asyncDelete(nativeHandle, post, port));
+    calloc.free(_pp);
+    _pp = nullptr;
+    textureId.dispose();
+    await deleted;
+  }
+
+  void _closeCallbacks() {
     Libfvp.unregisterPort(nativeHandle);
     _eventCb.close();
     Libfvp.unregisterType(nativeHandle, 0);
@@ -187,11 +238,19 @@ class Player {
     Libfvp.unregisterType(nativeHandle, 2);
 
     _receivePort.close();
+  }
 
-    Libmdk.instance.mdkPlayerAPI_delete(_pp);
-    calloc.free(_pp);
-    _pp = nullptr;
-    textureId.dispose();
+  /// Runs [post] with the port which receives the completion of the command.
+  Future<void> _queue(
+      void Function(Pointer<Void> postCObject, int sendPort) post) {
+    final completer = Completer<void>();
+    final port = RawReceivePort();
+    port.handler = (_) {
+      port.close();
+      completer.complete();
+    };
+    post(NativeApi.postCObject.cast(), port.sendPort.nativePort);
+    return completer.future;
   }
 
   /// Release current texture then create a new one for current [media], and update [textureId].
@@ -247,6 +306,13 @@ class Player {
   /// Set audio volume value. 1.0 is source value
   set volume(double value) {
     _volume = value;
+    if (_asyncCommands) {
+      if (!_disposed) {
+        _pendingCommands = _queue((post, port) =>
+            Libfvp.asyncSetVolume(nativeHandle, value, post, port));
+      }
+      return;
+    }
     _player.ref.setVolume
             .asFunction<void Function(Pointer<mdkPlayer>, double)>()(
         _player.ref.object, value);
@@ -326,6 +392,13 @@ class Player {
   /// https://github.com/wang-bin/mdk-sdk/wiki/Player-APIs#void-setstateplaybackstate-value
   set state(PlaybackState value) {
     _state = value;
+    if (_asyncCommands) {
+      if (!_disposed) {
+        _pendingCommands = _queue((post, port) => Libfvp.asyncSetState(
+            nativeHandle, value.rawValue, post, port));
+      }
+      return;
+    }
     _player.ref.setState.asFunction<void Function(Pointer<mdkPlayer>, int)>()(
         _player.ref.object, value.rawValue);
   }
@@ -769,7 +842,7 @@ class Player {
   }
 
   void _setVideoSize() {
-    if (_videoSize.isCompleted) {
+    if (_disposed || _videoSize.isCompleted) {
       // loading=>loaded, then frame decoded
       return;
     }
@@ -811,6 +884,11 @@ class Player {
 
   final _player = Libmdk.instance.mdkPlayerAPI_new();
   var _pp = calloc<Pointer<mdkPlayerAPI>>();
+
+  final bool _asyncCommands = debugAsyncCommands ?? Platform.isIOS;
+  Future<void> _pendingCommands = Future<void>.value();
+  Future<void>? _disposal;
+  bool _disposed = false; // set by the queued disposal only
 
   bool _live = false;
   var _videoSize = Completer<ui.Size?>();

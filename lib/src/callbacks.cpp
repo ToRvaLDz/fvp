@@ -13,6 +13,7 @@
 #include <thread>
 #include "dart_api_types.h"
 #include "callbacks.h"
+#include "player_queue.h"
 #if __has_include("version.h")
 #include "version.h"
 #endif
@@ -716,4 +717,66 @@ FVP_EXPORT bool MdkSnapshot(int64_t handle, int64_t texId, int w, int h, void* p
 #endif
     );
     return true;
+}
+
+// Asynchronous state/volume/delete. setState() waits for the audio output, so on
+// some platforms (iOS) it must not run on the calling thread. The commands act on
+// the raw handle: the wrapper in `players` is erased by the calling thread.
+
+static fvp::PlayerQueues& playerQueues()
+{
+    static auto* queues = new fvp::PlayerQueues(); // leaked: no destructor at exit
+    return *queues;
+}
+
+// Completion is a port message, not a function pointer: posting to the port of a
+// dead isolate (hot restart) just fails.
+static fvp::PlayerQueues::Task completion(void* post_c_object, int64_t send_port)
+{
+    const auto postCObject = reinterpret_cast<bool(*)(Dart_Port, Dart_CObject*)>(post_c_object);
+    const auto postGeneration = currentDartPostGeneration();
+    return [=]{
+        Dart_CObject msg{
+            .type = Dart_CObject_kInt64,
+            .value = {
+                .as_int64 = 0,
+            }
+        };
+        postToDart(postCObject, send_port, &msg, postGeneration);
+    };
+}
+
+static const mdkPlayerAPI* rawPlayer(int64_t handle)
+{
+    return reinterpret_cast<const mdkPlayerAPI*>(handle);
+}
+
+FVP_EXPORT void MdkAsyncOpen(int64_t handle)
+{
+    playerQueues().open(handle);
+}
+
+FVP_EXPORT void MdkAsyncSetState(int64_t handle, int state, void* post_c_object, int64_t send_port)
+{
+    playerQueues().post(handle, [=]{
+        const auto p = rawPlayer(handle);
+        p->setState(p->object, MDK_State(state));
+    }, completion(post_c_object, send_port));
+}
+
+FVP_EXPORT void MdkAsyncSetVolume(int64_t handle, float volume, void* post_c_object, int64_t send_port)
+{
+    playerQueues().post(handle, [=]{
+        const auto p = rawPlayer(handle);
+        p->setVolume(p->object, volume);
+    }, completion(post_c_object, send_port));
+}
+
+FVP_EXPORT void MdkAsyncDelete(int64_t handle, void* post_c_object, int64_t send_port)
+{
+    playerQueues().postFinal(handle, [=]{
+        auto p = rawPlayer(handle);
+        p->setState(p->object, MDK_State_Stopped);
+        mdkPlayerAPI_delete(&p);
+    }, completion(post_c_object, send_port));
 }

@@ -37,10 +37,10 @@ class MdkVideoPlayer extends mdk.Player {
   bool _initialized = false;
 
   @override
-  void dispose() {
+  Future<void> dispose() {
     streamCtl.close();
     _initialized = false;
-    super.dispose();
+    return super.dispose();
   }
 
   MdkVideoPlayer() : super() {
@@ -269,7 +269,15 @@ class MdkVideoPlayerPlatform extends VideoPlayerPlatform {
   @override
   Future<void> dispose(int playerId) async {
     _platformViewParams.remove(playerId);
-    _players.remove(playerId)?.dispose();
+    final player = _players.remove(playerId);
+    if (player == null) return;
+    final disposed = player.dispose();
+    // Queued deletion: the connection is open until it completes.
+    if (player.asyncCommands) {
+      await disposed;
+    } else {
+      unawaited(disposed);
+    }
   }
 
   /// Creation parameters for players rendering into a platform view
@@ -432,18 +440,28 @@ class MdkVideoPlayerPlatform extends VideoPlayerPlatform {
 
   @override
   Future<void> play(int playerId) async {
-    _players[playerId]?.state = mdk.PlaybackState.playing;
+    final player = _players[playerId];
+    player?.state = mdk.PlaybackState.playing;
+    await _commandsOf(player);
   }
 
   @override
   Future<void> pause(int playerId) async {
-    _players[playerId]?.state = mdk.PlaybackState.paused;
+    final player = _players[playerId];
+    player?.state = mdk.PlaybackState.paused;
+    await _commandsOf(player);
   }
 
   @override
   Future<void> setVolume(int playerId, double volume) async {
-    _players[playerId]?.volume = volume;
+    final player = _players[playerId];
+    player?.volume = volume;
+    await _commandsOf(player);
   }
+
+  /// Queued commands: the future completes when they have run.
+  Future<void>? _commandsOf(MdkVideoPlayer? player) =>
+      (player?.asyncCommands ?? false) ? player!.pendingCommands : null;
 
   @override
   Future<void> setPlaybackSpeed(int playerId, double speed) async {
