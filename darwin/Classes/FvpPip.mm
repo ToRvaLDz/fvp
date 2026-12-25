@@ -244,8 +244,9 @@ API_AVAILABLE(ios(15.0))
             hasVideoRect_ = YES;
         }
     }
-    // e.g. the device rotated during PiP and Dart measured again while restoring
-    if (restoredRequested_)
+    // e.g. the device rotated during PiP and Dart measured again while restoring. A cleared rect
+    // is skipped: Dart clears and measures again when it remounts the video, the target must not jump.
+    if (restoredRequested_ && hasVideoRect_)
         [self expandHostForRestore];
 }
 
