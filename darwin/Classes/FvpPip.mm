@@ -7,6 +7,8 @@
 //
 // Channel `fvp/pip` (standard method codec)
 //  Dart -> native: configure {enabled, playing, aspectW, aspectH, live, playLabel, pauseLabel}
+//                  videoRect {x, y, w, h, windowW, windowH} in points, where Flutter draws the video
+//                  (null: nowhere). Target of the restore animation, the full window without it.
 //  native -> Dart: modeChanged {active}, action {kind: play|pause}, stopped {restored}
 
 #import "FvpPip.h"
@@ -21,6 +23,7 @@
 #import <UIKit/UIKit.h>
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -65,6 +68,9 @@ API_AVAILABLE(ios(15.0))
     std::atomic<double> lastEnqueue_;
     BOOL restoredRequested_; // main thread only
     CGFloat aspect_;         // main thread only, width / height of the host view
+    BOOL hasVideoRect_;      // main thread only, the three below come from `videoRect`
+    CGRect videoRect_;
+    CGSize videoWindow_; // window size videoRect_ was measured in
     id backgroundObserver_;
     id lockObserver_; // screen locked while in PiP: pause, like Android
 
@@ -93,6 +99,9 @@ API_AVAILABLE(ios(15.0))
     lastEnqueue_ = 0.0;
     restoredRequested_ = NO;
     aspect_ = 1.0;
+    hasVideoRect_ = NO;
+    videoRect_ = CGRectZero;
+    videoWindow_ = CGSizeZero;
     pool_ = NULL;
     poolWidth_ = 0;
     poolHeight_ = 0;
@@ -173,6 +182,9 @@ API_AVAILABLE(ios(15.0))
                    aspectW:[(NSNumber*)args[@"aspectW"] doubleValue]
                    aspectH:[(NSNumber*)args[@"aspectH"] doubleValue]];
         result(nil);
+    } else if ([call.method isEqualToString:@"videoRect"]) {
+        [self applyVideoRect:call.arguments];
+        result(nil);
     } else {
         result(FlutterMethodNotImplemented);
     }
@@ -207,6 +219,34 @@ API_AVAILABLE(ios(15.0))
     [pip_ invalidatePlaybackState];
     NSLog(@"[fvp-pip] configure enabled=%d playing=%d live=%d controller=%d host=%d", enabled, playing, live,
           pip_ != nil, hostView_.superview != nil);
+}
+
+// Anything but a dictionary of finite numbers with a positive size clears the stored rect.
+// Only the restore animation reads it: the host view stays tiny until then.
+- (void)applyVideoRect:(id)arguments {
+    hasVideoRect_ = NO;
+    if ([arguments isKindOfClass:[NSDictionary class]]) {
+        NSDictionary* args = (NSDictionary*)arguments;
+        NSArray<NSString*>* keys = @[ @"x", @"y", @"w", @"h", @"windowW", @"windowH" ];
+        double v[6] = {};
+        bool valid = true;
+        for (NSUInteger i = 0; valid && i < 6; ++i) {
+            id value = args[keys[i]];
+            valid = [value isKindOfClass:[NSNumber class]];
+            if (valid) {
+                v[i] = [(NSNumber*)value doubleValue];
+                valid = std::isfinite(v[i]);
+            }
+        }
+        if (valid && v[2] > 0 && v[3] > 0) {
+            videoRect_ = CGRectMake(v[0], v[1], v[2], v[3]);
+            videoWindow_ = CGSizeMake(v[4], v[5]);
+            hasVideoRect_ = YES;
+        }
+    }
+    // e.g. the device rotated during PiP and Dart measured again while restoring
+    if (restoredRequested_)
+        [self expandHostForRestore];
 }
 
 - (UIWindow*)findKeyWindow {
@@ -265,12 +305,22 @@ API_AVAILABLE(ios(15.0))
     [CATransaction commit];
 }
 
-// Restore animation target: the full window. finishPictureInPicture shrinks it back.
+// Restore animation target: where Flutter draws the video, else the full window.
+// finishPictureInPicture shrinks it back.
 - (void)expandHostForRestore {
     UIView* superview = hostView_.superview;
     if (!superview)
         return;
-    hostView_.frame = superview.bounds;
+    const CGRect bounds = superview.bounds;
+    // a rect measured in another window size is stale; 1 pt of tolerance for rounding
+    const bool useVideoRect = hasVideoRect_ && std::fabs(videoWindow_.width - bounds.size.width) <= 1.0 &&
+                              std::fabs(videoWindow_.height - bounds.size.height) <= 1.0 &&
+                              CGRectContainsRect(CGRectInset(bounds, -1.0, -1.0), videoRect_);
+    const CGRect target = useVideoRect ? videoRect_ : bounds;
+    NSLog(@"[fvp-pip] restore target %.1f,%.1f %.1fx%.1f in window %.1fx%.1f (%s)", (double)target.origin.x,
+          (double)target.origin.y, (double)target.size.width, (double)target.size.height, (double)bounds.size.width,
+          (double)bounds.size.height, useVideoRect ? "video rect" : "full window fallback");
+    hostView_.frame = target;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     layer_.frame = hostView_.bounds;
@@ -580,8 +630,8 @@ API_AVAILABLE(ios(15.0))
     NSLog(@"[fvp-pip] restore user interface");
     restoredRequested_ = YES;
     [self send:@"stopped" arguments:@{@"restored" : @YES}];
-    // AVKit animates the window back onto the source view: grow the tiny host view to the whole
-    // window (where the player is), else the window flies into the top-left corner and vanishes.
+    // AVKit animates the window back onto the source view: move and grow the tiny host view to
+    // where the player draws the video, else the window flies into the top-left corner and vanishes.
     [self expandHostForRestore];
     completionHandler(YES);
 }
