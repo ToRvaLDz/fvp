@@ -42,6 +42,7 @@ let package = Package(
                 .linkedFramework("FlutterMacOS", .when(platforms: [.macOS])),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("AVKit"),
+                .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("Metal"),
